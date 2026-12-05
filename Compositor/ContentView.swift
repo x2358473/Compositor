@@ -260,7 +260,6 @@ struct ContentView: View {
                 .buttonStyle(EditorToolbarPillStyle())
                 .disabled(session.document == nil)
             }
-            .sharedBackgroundVisibility(.hidden)
         }
     }
 
