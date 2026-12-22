@@ -25,6 +25,18 @@ let uuid: Schema = ["type": "string", "format": "uuid"]
 let number: Schema = ["type": "number"]
 let boolean: Schema = ["type": "boolean"]
 let dimension: Schema = ["type": "integer", "minimum": 1, "maximum": 30000]
+let raw: Schema = [
+    "type": "object",
+    "properties": [
+        "exposure": ["type": "number", "minimum": -3, "maximum": 3],
+        "temperature": ["type": "number", "minimum": 2000, "maximum": 12000],
+        "tint": ["type": "number", "minimum": -150, "maximum": 150],
+        "boost": ["type": "number", "minimum": 0, "maximum": 1],
+        "noise_reduction": ["type": "number", "minimum": 0, "maximum": 1],
+        "lens_correction": boolean, "highlight_recovery": boolean,
+    ] as Schema,
+    "additionalProperties": false,
+]
 let transform: Schema = [
     "type": "object",
     "properties": ["x": number, "y": number, "width": number, "height": number, "rotation": number,
@@ -64,7 +76,9 @@ tool("run_command", "Invoke a native editor command by its ID from list_commands
 tool("preview", "Render a flattened PNG preview of the active project, up to 960 pixels on its longer side.",
      readOnly: true)
 tool("import_media", "Import a local image, GIF, or movie into the active project as a layer. Movie layers link to "
-     + "the original file. RAW and Photoshop imports may need interaction in the app.", ["path": string])
+     + "the original file. For RAW files, pass raw to develop without a dialog using as-shot settings plus any overrides "
+     + "(exposure in EV, temperature in Kelvin). Use {} for as-shot. Otherwise RAW and Photoshop imports may need "
+     + "interaction in the app.", ["path": string], ["raw": raw])
 tool("save_project", "Save an already named project to its current .comp file.")
 tool("save_project_copy", "Write a .comp copy to a new local path, leaving the open tab attached to its current file.",
      ["path": string])
@@ -96,14 +110,14 @@ tool("add_mask", "Add a layer mask using the current selection, or fill it to re
 tool("set_selection", "Select all, deselect, or select a rectangle using canvas pixel coordinates.",
      ["mode": ["enum": ["all", "none", "rectangle"]]], ["x": number, "y": number, "width": number, "height": number])
 tool("invert_pixels", "Invert the active layer's pixels within the current selection.")
-tool("brush_stroke", "Paint an undoable stroke using canvas pixel coordinates. The points are in drawing order.", [
+tool("brush_stroke", "Paint an undoable stroke using canvas pixel coordinates. The points are in drawing order. The brush is the soft airbrush (hardness firms it up), a pen that lays tapered ink, or a pencil with paper grain; hardness is for the airbrush only.", [
     "points": ["type": "array", "minItems": 1, "maxItems": 256,
                "items": ["type": "object", "properties": ["x": number, "y": number], "required": ["x", "y"],
                          "additionalProperties": false] as Schema],
     "diameter": ["type": "number", "minimum": 1, "maximum": 2000],
     "hardness": ["type": "number", "minimum": 0, "maximum": 1],
     "opacity": ["type": "number", "minimum": 0.01, "maximum": 1], "color": string,
-])
+], ["brush": ["enum": ["airbrush", "pen", "pencil"]]])
 tool("select_gif_frame", "Show a GIF frame by one-based position in the filmstrip.",
      ["frame": ["type": "integer", "minimum": 1]])
 tool("set_gif_delay", "Set a uniform GIF frame delay in milliseconds, or pass null to restore original timing.",
@@ -142,10 +156,10 @@ func validate(_ value: Any, _ schema: Schema, _ label: String) throws {
         if (schema["required"] as? [String] ?? []).contains(where: { object[$0] == nil }) {
             throw Problem("Missing required fields in \(label).")
         }
-        if schema["additionalProperties"] as? Bool == false, object.keys.contains(where: { properties[$0] == nil }) {
-            throw Problem("Unexpected fields in \(label).")
+        if schema["additionalProperties"] as? Bool == false, let key = object.keys.first(where: { properties[$0] == nil }) {
+            throw Problem("Unexpected field \(label).\(key).")
         }
-        for (key, item) in object { if let rule = properties[key] as? Schema { try validate(item, rule, key) } }
+        for (key, item) in object { if let rule = properties[key] as? Schema { try validate(item, rule, "\(label).\(key)") } }
     }
     if let array = value as? [Any], let items = schema["items"] as? Schema {
         guard ((schema["minItems"] as? Int ?? 0)...(schema["maxItems"] as? Int ?? limit)).contains(array.count) else {

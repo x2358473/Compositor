@@ -119,7 +119,11 @@ private struct GIFLayerTimelineState {
 @Observable
 final class EditorSession {
     var skipsInitialClipboardCanvasSize = false
-    var document: CanvasDocument?
+    var document: CanvasDocument? {
+        didSet { if hasDocument != (document != nil) { hasDocument = document != nil } }
+    }
+    /// Whether a canvas is open, for views that need only that: one reading `document` is updated by every edit to it.
+    private(set) var hasDocument = false
     /// Runtime animation data keyed by the imported layer, so switching layers restores that GIF's timeline.
     private var gifTimelinesByLayerID: [UUID: GIFLayerTimelineState] = [:]
     private func gifTimeline(for layer: ImageLayer) -> GIFLayerTimelineState? {
@@ -190,6 +194,26 @@ final class EditorSession {
         var displayed = layer
         displayed.asset = asset
         return displayed
+    }
+
+    /// What Hue/Saturation, Levels or a filter is previewing on the layer, if anything.
+    func colorPreviewImage(for id: UUID) -> CGImage? {
+        filterEdit?.previewImage(for: id) ?? levels?.previewImage(for: id) ?? hueSaturation?.previewImage(for: id)
+    }
+
+    /// The layer its effects are made from while Hue/Saturation, Levels or a filter previews on it: the preview's
+    /// pixels, drawn at `transform` (grown, for a filter that reaches past the layer's edge). A preview made on a
+    /// smaller copy has its effects scaled down with it, so a stroke keeps its width. Nil when nothing previews.
+    func colorPreviewLayer(for layer: ImageLayer, transform: LayerTransform) -> ImageLayer? {
+        guard let image = colorPreviewImage(for: layer.id), let asset = layer.asset,
+              layer.transform.size.width > 0, transform.size.width > 0 else { return nil }
+        var previewing = layer
+        previewing.asset = ImportedImage(image: image, thumbnail: asset.thumbnail, name: asset.name)
+        // The layer's pixels per point, and the preview's: their ratio is how much smaller the preview was made.
+        let full = CGFloat(asset.image.width) / layer.transform.size.width
+        let shown = CGFloat(image.width) / transform.size.width
+        if let effects = layer.effects, abs(shown / full - 1) > 0.001 { previewing.effects = effects.scaled(by: shown / full) }
+        return previewing
     }
 
     func selectedGIFFrameIndex(for layerID: UUID) -> Int? {
@@ -304,9 +328,22 @@ final class EditorSession {
     var layerSearchText = ""
     var layerTypeFilter: Set<LayerType> = []
     var cropRect: CGRect?
+    /// Perspective is one of the Crop tool's mutually exclusive frame choices.
+    var cropPerspective: Bool { cropRatioChoice == "Perspective" }
+    var cropCorners: [CGPoint]?
     var cropRatioChoice = "Free"
     var cropError: String?
-    var transformEdit: TransformEdit?
+    @ObservationIgnored var meshCache: MeshCache?
+    var transformEdit: TransformEdit? {
+        didSet {
+            if transformEdit?.mesh == nil { meshCache = nil }
+            let phase = TransformPhase(transformEdit)
+            if transformPhase != phase { transformPhase = phase }
+        }
+    }
+    /// What the menus and panels need to know of `transformEdit`: they'd be brought up to date at every step of a drag
+    /// if they read that, whose draft changes with each.
+    private(set) var transformPhase = TransformPhase(nil)
     @ObservationIgnored var distortPreviewCache: [UUID: DistortPreviewCache] = [:]
     @ObservationIgnored var distortEffectsCache: [UUID: DistortEffectsCache] = [:]
     /// Document positions a move has just snapped to, drawn as guides while it lasts.
@@ -351,6 +388,16 @@ final class EditorSession {
     var blurMode: BlurToolMode = .liquify
     /// The Brush's two modes: Paint lays down the foreground color, Erase clears pixels away (B and E).
     var brushMode: BrushToolMode = .paint
+    /// The Brush's tip, for painting and erasing alike. Each keeps its own size: a broad airbrush and a fine pen
+    /// aren't the same brush resized.
+    var brushKind = BrushKind.airbrush {
+        didSet {
+            guard brushKind != oldValue else { return }
+            brushKindSizes[oldValue] = brushSettings.diameter
+            if let size = brushKindSizes[brushKind] { brushSettings.diameter = size }
+        }
+    }
+    @ObservationIgnored var brushKindSizes: [BrushKind: CGFloat] = [.pen: 6, .pencil: 4]
     /// The tool rail's icon, which follows the mode a tool is in.
     func symbol(for tool: NavigationTool) -> String {
         tool == .brush && brushMode == .erase ? "eraser" : tool.symbol
@@ -672,6 +719,10 @@ final class EditorSession {
             else { mergeFloatingTransform(edit, floating) }
             return
         }
+        if let mesh = edit.mesh {
+            if mesh.changed { commitWarp(edit, mesh: mesh); return }
+            if activeLayer?.transform == edit.draft { return }
+        }
         if edit.mask { commitMaskTransform(edit); return }
         if let corners = edit.corners { commitDistort(edit, corners: corners); return }
         if let group = edit.group {
@@ -752,6 +803,7 @@ final class EditorSession {
         commitTransform()
     }
     func nudgeLayer(dx: CGFloat, dy: CGFloat) {
+        guard transformEdit?.mesh == nil else { return }
         let alreadyEditing = transformEdit != nil
         if !alreadyEditing { beginTransform(persistent: false) }
         guard var value = transformEdit?.draft else { return }
@@ -783,7 +835,7 @@ final class EditorSession {
 
     /// Puts the develop sheet up and waits for the choice; nil means the import was cancelled.
     func developRaw(_ url: URL) async -> RawDevelopSettings? {
-        let asShot = RawImporter.asShot(url) ?? RawDevelopSettings()
+        let asShot = await RawImporter.Queue.shared.asShot(url) ?? RawDevelopSettings()
         if let confirmRawDevelop { return await confirmRawDevelop(url, asShot) }
         return await withCheckedContinuation { continuation in
             rawContinuation = continuation
@@ -803,8 +855,8 @@ final class EditorSession {
     func endRawDevelop() {
         showsRawDevelop = false
         rawImporting = false
+        if let url = rawDevelop?.url { Task { await RawImporter.Queue.shared.release(url) } }
         rawDevelop = nil
-        Task { await RawImporter.Queue.shared.release() }
     }
     @ObservationIgnored private var conversionContinuation: CheckedContinuation<Bool, Never>?
     /// Cancel pressed while a Photoshop file was still being read.
@@ -841,7 +893,7 @@ final class EditorSession {
     var isModified: Bool { history.isModified }
     var canUseHistory: Bool {
         _ = showsBusy
-        return selectionAmountOperation == nil && colorRange == nil && textDraft == nil && !isProjectBusy && !isImporting && brushStroke == nil && warpStroke == nil && levels == nil && !showsNewDocument && !showsImporter && renamingLayerID == nil && importError == nil && transformEdit == nil && !showsConversionSheet
+        return selectionAmountOperation == nil && colorRange == nil && textDraft == nil && !isProjectBusy && !isImporting && brushStroke == nil && warpStroke == nil && levels == nil && !showsNewDocument && !showsImporter && renamingLayerID == nil && importError == nil && !transformPhase.isActive && !showsConversionSheet
     }
     var canUndo: Bool { canUseHistory && (history.canUndo || gradientEdit != nil) }
     var canRedo: Bool { canUseHistory && history.canRedo }
@@ -892,17 +944,17 @@ final class EditorSession {
     /// pixels) or for a moment's work, which flashed the whole panel gray for a frame. `canEditLayers` still blocks
     /// layer changes through all of them; the panel's actions check it themselves.
     var layersLookEditable: Bool {
-        selectionAmountOperation == nil && colorRange == nil && textDraft == nil && document != nil && !showsBusy
+        selectionAmountOperation == nil && colorRange == nil && textDraft == nil && hasDocument && !showsBusy
             && !isImporting && !showsNewDocument && !showsImporter && renamingLayerID == nil
-            && transformEdit?.persistent != true && cropRect == nil && gradientEdit == nil
+            && !transformPhase.isPersistent && cropRect == nil && gradientEdit == nil
             && hueSaturation == nil && levels == nil && filterEdit == nil && adjustmentEditingID == nil
     }
-    var canEditLayers: Bool { transformEdit == nil && canEditLayersOnceTransformCommitted }
+    var canEditLayers: Bool { !transformPhase.isActive && canEditLayersOnceTransformCommitted }
     /// As `canEditLayers`, but for a command that commits a pending transform first, so a move in progress doesn't
     /// stop it.
     var canEditLayersOnceTransformCommitted: Bool {
         _ = showsBusy
-        return selectionAmountOperation == nil && colorRange == nil && textDraft == nil && document != nil && brushStroke == nil && warpStroke == nil && !isProjectBusy && !isImporting && !showsNewDocument && !showsImporter && renamingLayerID == nil && cropRect == nil && gradientEdit == nil && pixelMove == nil && hueSaturation == nil && levels == nil && filterEdit == nil && adjustmentEditingID == nil
+        return selectionAmountOperation == nil && colorRange == nil && textDraft == nil && hasDocument && brushStroke == nil && warpStroke == nil && !isProjectBusy && !isImporting && !showsNewDocument && !showsImporter && renamingLayerID == nil && cropRect == nil && gradientEdit == nil && pixelMove == nil && hueSaturation == nil && levels == nil && filterEdit == nil && adjustmentEditingID == nil
     }
 
     /// Where a new layer goes in `layers`: just above the active layer, or with a folder selected, at the top of the
@@ -1069,7 +1121,8 @@ final class EditorSession {
     private struct ImportRequest {
         let files: [(url: URL, scoped: Bool)]
         let point: CGPoint?
-        let completion: CheckedContinuation<Void, Never>
+        let rawOverrides: ((RawDevelopSettings) throws -> RawDevelopSettings)?
+        let completion: CheckedContinuation<String?, Never>
     }
     private var pendingImports: [ImportRequest] = []
 
@@ -1094,11 +1147,23 @@ final class EditorSession {
         if brushStroke != nil { await finishBrush() }
         cancelCrop()
         commitTransform()
+        _ = await enqueueImport(urls, at: point, rawOverrides: nil)
+    }
+
+    /// A single unattended import. Keep the overrides with this request, so a drop
+    /// queued behind it still gets its own sheet. Report errors to the caller.
+    func importRaw(_ url: URL, overrides: @escaping (RawDevelopSettings) throws -> RawDevelopSettings) async -> String? {
+        guard RawImporter.matches(url) else { return "The raw option requires a RAW image." }
+        return await enqueueImport([url], at: nil, rawOverrides: overrides)
+    }
+
+    private func enqueueImport(_ urls: [URL], at point: CGPoint?,
+                               rawOverrides: ((RawDevelopSettings) throws -> RawDevelopSettings)?) async -> String? {
         // Hold sandbox grants while requests wait behind an in-progress decode.
         let files = urls.map { (url: $0, scoped: $0.startAccessingSecurityScopedResource()) }
         await waitForProjectAccess()
-        await withCheckedContinuation { completion in
-            pendingImports.append(ImportRequest(files: files, point: point, completion: completion))
+        return await withCheckedContinuation { completion in
+            pendingImports.append(ImportRequest(files: files, point: point, rawOverrides: rawOverrides, completion: completion))
             if !isImporting {
                 isImporting = true
                 Task { await drainImports() }
@@ -1110,6 +1175,7 @@ final class EditorSession {
         var failures: [String] = []
         while !pendingImports.isEmpty {
           let request = pendingImports.removeFirst()
+          var rawError: String?
           let psdOnly = request.files.allSatisfy { PSDReader.matches($0.0) }
           beginEdit(psdOnly ? "Import Photoshop File" : "Import")
           // No document: the first successful image determines the canvas, regardless of drop point.
@@ -1138,16 +1204,20 @@ final class EditorSession {
                     let (movie, frame) = try await MovieFramePicker.open(url, remainingPixels: DocumentLimits.documentPixelBudget - usedPixels)
                     insert(frame, centeredAt: point, movie: movie)
                 } else if RawImporter.matches(url) {
-                    guard let size = RawImporter.pixelSize(url) else { throw ImageImportError.unreadable }
+                    guard let size = await RawImporter.Queue.shared.pixelSize(url) else { throw ImageImportError.unreadable }
                     guard size.width <= DocumentLimits.maxSide, size.height <= DocumentLimits.maxSide,
                           size.width * size.height <= DocumentLimits.documentPixelBudget - usedPixels else { throw ImageImportError.tooLarge }
-                    guard let settings = await developRaw(url) else { continue }
+                    let settings: RawDevelopSettings
+                    if let overrides = request.rawOverrides {
+                        guard let asShot = await RawImporter.Queue.shared.asShot(url) else { throw ImageImportError.unreadable }
+                        settings = try overrides(asShot)
+                    } else {
+                        guard let chosen = await developRaw(url) else { continue }
+                        settings = chosen
+                    }
                     defer { if rawImporting { endRawDevelop() } }
-                    // Seconds of work: off the main actor, or pressing Import freezes the window.
-                    // A 16-bit layer: a RAW's latitude stays for later Levels, Curves and Camera Raw (`DeepLayer`).
-                    guard let developed = await RawImporter.Queue.shared.develop(url, settings: settings, limit: nil, sixteenBit: true)
-                    else { throw ImageImportError.unreadable }
-                    insert(try DeepLayer.asset(developed, name: url.deletingPathExtension().lastPathComponent), centeredAt: point)
+                    // Off the main actor, layer and all, or pressing Import freezes the window.
+                    insert(try await RawImporter.Queue.shared.layer(url, settings: settings), centeredAt: point)
                     if rawOpensCameraRaw { cameraRawAfterImport = activeLayerID }
                     rawOpensCameraRaw = false
                 } else if UTType(filenameExtension: url.pathExtension)?.conforms(to: .svg) == true {
@@ -1205,11 +1275,13 @@ final class EditorSession {
                     insert(asset, centeredAt: point)
                 }
             } catch {
-                failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                let message = "\(url.lastPathComponent): \(error.localizedDescription)"
+                if request.rawOverrides != nil { rawError = message }
+                else { failures.append(message) }
             }
           }
           endEdit()
-          request.completion.resume()
+          request.completion.resume(returning: rawError)
         }
         isImporting = false
         if !failures.isEmpty { importError = failures.joined(separator: "\n\n") }
